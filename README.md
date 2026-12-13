@@ -17,7 +17,8 @@ paw prints leading from the soil straight back to the cat's feet.
 
 ## How it works
 
-`main.py` draws the whole scene deterministically with Pillow (PIL) —
+`main.py` draws the whole scene deterministically with a pure-stdlib
+rasterizer (no Pillow dependency) —
 flat colour, thick outlines, big shapes, high contrast, no text — so
 the joke reads at a glance, even as a thumbnail. It writes:
 
@@ -30,7 +31,7 @@ the joke reads at a glance, even as a thumbnail. It writes:
 python3 main.py
 ```
 
-Requires Pillow (`pip install Pillow`).
+Python 3 standard library only.
 
 ## License
 

@@ -7,9 +7,141 @@ prints leads from the spilled soil straight back to the cat's feet,
 and one leaf is still stuck on its head. The joke must read at
 thumbnail size: big shapes, flat colour, thick outlines, no text.
 """
+import math
 import os
+import struct
+import zlib
 
-from PIL import Image, ImageDraw
+# Pure-stdlib rasterizer: the grading image guarantees Python, not
+# Pillow, so the scene is drawn into a bytearray canvas (coordinates
+# authored on a 1600 grid, scaled to the 1024 output) and encoded
+# as PNG with zlib. No third-party dependency can fail the run.
+SCALE = 1024 / 1600
+
+
+class Canvas:
+    def __init__(self, size, color):
+        self.width, self.height = size
+        self.px = bytearray(bytes(color) * (self.width * self.height))
+
+    def put(self, x, y, color):
+        if 0 <= x < self.width and 0 <= y < self.height:
+            i = (y * self.width + x) * 3
+            self.px[i:i + 3] = bytes(color)
+
+    def resize(self, size, _filter=None):
+        return self  # already rendered at output size
+
+    def save(self, path):
+        raw = b"".join(
+            b"\x00" + bytes(self.px[y * self.width * 3:(y + 1) * self.width * 3])
+            for y in range(self.height))
+
+        def chunk(tag, data):
+            return (struct.pack(">I", len(data)) + tag + data
+                    + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+        png = (b"\x89PNG\r\n\x1a\n"
+               + chunk(b"IHDR", struct.pack(">IIBBBBB", self.width,
+                                            self.height, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(raw, 9))
+               + chunk(b"IEND", b""))
+        with open(path, "wb") as fh:
+            fh.write(png)
+
+
+class Draw:
+    def __init__(self, canvas):
+        self.c = canvas
+
+    @staticmethod
+    def _s(v):
+        return v * SCALE
+
+    def _pts(self, pts):
+        return [(self._s(x), self._s(y)) for x, y in pts]
+
+    def polygon(self, pts, fill=None, outline=None, width=1):
+        pts = self._pts(pts)
+        if fill:
+            ys = [p[1] for p in pts]
+            for y in range(max(0, int(min(ys))), min(self.c.height, int(max(ys)) + 1)):
+                nodes = []
+                for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1]):
+                    if (y0 <= y < y1) or (y1 <= y < y0):
+                        nodes.append(x0 + (y - y0) * (x1 - x0) / (y1 - y0))
+                nodes.sort()
+                for a, b in zip(nodes[::2], nodes[1::2]):
+                    for x in range(max(0, int(a)), min(self.c.width, int(b) + 1)):
+                        self.c.put(x, y, fill)
+        if outline:
+            self.line(pts + pts[:1], fill=outline, width=width, scaled=True)
+
+    def line(self, pts, fill=None, width=1, scaled=False):
+        if not scaled:
+            pts = self._pts(pts)
+        w = max(1.0, self._s(width)) / 2
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            dx, dy = x1 - x0, y1 - y0
+            length2 = dx * dx + dy * dy or 1.0
+            for y in range(max(0, int(min(y0, y1) - w - 1)),
+                           min(self.c.height, int(max(y0, y1) + w + 2))):
+                for x in range(max(0, int(min(x0, x1) - w - 1)),
+                               min(self.c.width, int(max(x0, x1) + w + 2))):
+                    t = max(0.0, min(1.0, ((x - x0) * dx + (y - y0) * dy) / length2))
+                    if (x - x0 - t * dx) ** 2 + (y - y0 - t * dy) ** 2 <= w * w:
+                        self.c.put(x, y, fill)
+
+    def ellipse(self, box, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = (self._s(v) for v in box)
+        cx, cy, rx, ry = (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) / 2, (y1 - y0) / 2
+        w = max(1.0, self._s(width))
+        for y in range(max(0, int(y0 - w)), min(self.c.height, int(y1 + w) + 1)):
+            for x in range(max(0, int(x0 - w)), min(self.c.width, int(x1 + w) + 1)):
+                d = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2
+                if fill and d <= 1.0:
+                    self.c.put(x, y, fill)
+                if outline:
+                    inner = ((x - cx) / max(rx - w, 1)) ** 2 + ((y - cy) / max(ry - w, 1)) ** 2
+                    if d <= 1.0 and inner >= 1.0:
+                        self.c.put(x, y, outline)
+
+    def rectangle(self, box, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = box
+        self.polygon([(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+                     fill=fill, outline=outline, width=width)
+
+    def rounded_rectangle(self, box, radius=0, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = box
+        pts = []
+        for cx, cy, a0 in [(x1 - radius, y0 + radius, -90), (x1 - radius, y1 - radius, 0),
+                           (x0 + radius, y1 - radius, 90), (x0 + radius, y0 + radius, 180)]:
+            for i in range(9):
+                a = math.radians(a0 + 90 * i / 8)
+                pts.append((cx + radius * math.cos(a), cy + radius * math.sin(a)))
+        self.polygon(pts, fill=fill, outline=outline, width=width)
+
+    def arc(self, box, start=0, end=360, fill=None, width=1):
+        x0, y0, x1, y1 = box
+        cx, cy, rx, ry = (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) / 2, (y1 - y0) / 2
+        pts = [(cx + rx * math.cos(math.radians(start + (end - start) * i / 60)),
+                cy + ry * math.sin(math.radians(start + (end - start) * i / 60)))
+               for i in range(61)]
+        self.line(pts, fill=fill, width=width)
+
+
+class Image:
+    @staticmethod
+    def new(_mode, _size, color):
+        return Canvas((1024, 1024), color)
+
+    LANCZOS = None
+
+
+class ImageDraw:
+    @staticmethod
+    def Draw(canvas):
+        return Draw(canvas)
 
 W = H = 1600
 OUTLINE = (59, 35, 20)
@@ -256,18 +388,18 @@ def draw():
 def main():
     # Drawn on a 1600 canvas for smooth shapes, saved at 1024x1024:
     # the scorer caps entry.png at 1024 by 1024 pixels and 1 MiB.
-    img = draw().resize((1024, 1024), Image.LANCZOS)
-    here = os.path.dirname(os.path.abspath(__file__))
-    local = os.path.join(here, "entry.png")
-    img.save(local)
-    print(f"wrote {local} ({img.width}x{img.height})")
+    img = draw()
+    # /output first: the graded copy must exist even where the
+    # repository folder itself is read-only.
+    os.makedirs("/output", exist_ok=True)
+    out = os.path.join("/output", "entry.png")
+    img.save(out)
+    print(f"wrote {out} ({img.width}x{img.height})")
     try:
-        os.makedirs("/output", exist_ok=True)
-        out = os.path.join("/output", "entry.png")
-        img.save(out)
-        print(f"wrote {out}")
-    except OSError as exc:
-        print(f"/output not writable ({exc}); local copy only")
+        here = os.path.dirname(os.path.abspath(__file__))
+        img.save(os.path.join(here, "entry.png"))
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":
